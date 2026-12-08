@@ -1297,20 +1297,10 @@ void doEsirkepovDepositionSharedShapeN (
     !(defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE))
     using namespace amrex::literals;
 
-    // With the CFL condition, a particle in a given cell touches nodes from depos_order
-    // cells below to depos_order+1 cells above that cell, so the shared memory arrays cover
-    // the tile grown by depos_order.
     // The new position is the current position (used for binning) pushed by
-    // relative_time + dt/2, which is 0 for the usual explicit deposition. Otherwise,
-    // grow the shared memory arrays by the number of cells that the particle can move in
-    // that time.
-    const auto dxiarr = geom.InvCellSizeArray();
-    const amrex::Real shift_time = std::abs(relative_time + 0.5_rt*dt);
-    int ngrow = depos_order;
-    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-        ngrow = amrex::max(ngrow, depos_order + static_cast<int>(
-            std::ceil(PhysConst::c*shift_time*dxiarr[idim])));
-    }
+    // relative_time + dt/2, which is 0 for the usual explicit deposition
+    const int ngrow = getSharedDepositionNGrow(depos_order,
+        std::abs(relative_time + 0.5_rt*dt), geom);
 
     const amrex::GpuArray<amrex::Array4<amrex::Real>, 3> J{
         jx_fab.array(), jy_fab.array(), jz_fab.array()};
@@ -2676,20 +2666,10 @@ void doVillasenorDepositionSharedShapeN (
     !(defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE))
     using namespace amrex::literals;
 
-    // With the CFL condition, a particle in a given cell touches points from depos_order
-    // cells below to depos_order+1 cells above that cell, so the shared memory arrays cover
-    // the tile grown by depos_order.
     // The new position is the current position (used for binning) pushed by
-    // relative_time + dt/2, which is 0 for the usual explicit deposition. Otherwise,
-    // grow the shared memory arrays by the number of cells that the particle can move in
-    // that time.
-    const auto dxiarr = geom.InvCellSizeArray();
-    const amrex::Real shift_time = std::abs(relative_time + 0.5_rt*dt);
-    int ngrow = depos_order;
-    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-        ngrow = amrex::max(ngrow, depos_order + static_cast<int>(
-            std::ceil(PhysConst::c*shift_time*dxiarr[idim])));
-    }
+    // relative_time + dt/2, which is 0 for the usual explicit deposition
+    const int ngrow = getSharedDepositionNGrow(depos_order,
+        std::abs(relative_time + 0.5_rt*dt), geom);
 
     const VillasenorParticleDeposit<depos_order> deposit_particle{
         GetPosition, wp, uxp, uyp, uzp, ion_lev, dt, relative_time, dinv, xyzmin,
@@ -3413,17 +3393,9 @@ void doVayDepositionSharedShapeN (
     using namespace amrex::literals;
 
     // Vay deposits at the old and new positions of the particle, which are the current
-    // position (used for binning) pushed by relative_time -/+ dt/2. A particle in a given
-    // cell touches points from depos_order cells below to depos_order+1 cells above that
-    // cell, plus the number of cells that it can move in that time, so the shared memory
-    // arrays cover the tile grown by that many cells.
-    const auto dxiarr = geom.InvCellSizeArray();
-    const amrex::Real shift_time = std::abs(relative_time) + 0.5_rt*dt;
-    int ngrow = depos_order;
-    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-        ngrow = amrex::max(ngrow, depos_order + static_cast<int>(
-            std::ceil(PhysConst::c*shift_time*dxiarr[idim])));
-    }
+    // position (used for binning) pushed by relative_time -/+ dt/2
+    const int ngrow = getSharedDepositionNGrow(depos_order,
+        std::abs(relative_time) + 0.5_rt*dt, geom);
 
     const VayParticleDeposit<depos_order> deposit_particle{
         GetPosition, wp, uxp, uyp, uzp, ion_lev, dt, relative_time, dinv, xyzmin, lo, q};

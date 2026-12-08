@@ -22,12 +22,14 @@
 #include <AMReX_Array4.H>
 #include <AMReX_Box.H>
 #include <AMReX_ConstexprFor.H>
+#include <AMReX_Geometry.H>
 #include <AMReX_GpuDevice.H>
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_GpuMemory.H>
 #include <AMReX_IntVect.H>
 #include <AMReX_ParticleUtil.H>
 
+#include <cmath>
 #include <cstddef>
 
 /*
@@ -202,6 +204,37 @@ void doSharedDepositionImpl (const DepositParticle& deposit_particle,
             });
         }
     });
+}
+
+/**
+ * \brief Number of cells by which the tiles are grown for the shared memory arrays of
+ *        doSharedDeposition, so that they contain the deposition stencils of all the
+ *        particles binned in the tile.
+ *
+ * Particles are binned by their current position. With the CFL condition, a particle
+ * in a given cell touches points from depos_order cells below to depos_order+1 cells
+ * above that cell. Growing the tile by depos_order cells covers this: for nodal arrays,
+ * the extra point above comes from converting the grown cell-centered box to the nodal
+ * index type. If the deposition uses positions shifted in time from the current position,
+ * the tile is further grown by the number of cells that a particle can cross in that time
+ * at the speed of light.
+ *
+ * \param depos_order  deposition order
+ * \param shift_time   maximum time between the current particle position and the
+ *                     positions used in the deposition
+ * \param geom         geometry, for the cell size
+ */
+inline
+int getSharedDepositionNGrow (const int depos_order, const amrex::Real shift_time,
+                              const amrex::Geometry& geom)
+{
+    const auto dxiarr = geom.InvCellSizeArray();
+    int max_shift_cells = 0;
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        max_shift_cells = amrex::max(max_shift_cells, static_cast<int>(
+            std::ceil(PhysConst::c*shift_time*dxiarr[idim])));
+    }
+    return depos_order + max_shift_cells;
 }
 
 /**
