@@ -2832,33 +2832,41 @@ void doVillasenorDepositionShapeNImplicit ([[maybe_unused]]const amrex::Particle
 }
 
 /**
- * \brief Bitmask of the arrays that the Vay deposition kernel deposits into: the temporary
- *        arrays t0 to t3 (in 3D, all four; in 2D, t0 and t1) and, in 2D, Dy.
+ * \brief Indices of the arrays that the Vay deposition kernel deposits into: the temporary
+ *        arrays t0 to t3 in 3D, and the temporary arrays t0, t1 and Dy in 2D.
  *
+ * The kernel selects the arrays to deposit into with a bitmask, where bit n is for array n.
  * As for JComponents, the shared memory deposition uses this to deposit into one array at
  * a time when the shared memory arrays for all of them do not fit in shared memory.
  */
 namespace VayArrays {
-    enum : int { t0 = 1, t1 = 2, t2 = 4, t3 = 8, Dy = 16, all = t0 | t1 | t2 | t3 | Dy };
+#if defined(WARPX_DIM_3D)
+    enum : int { t0, t1, t2, t3, n };
+#else
+    enum : int { t0, t1, Dy, n };
+#endif
+    //! Bitmask of all the arrays
+    constexpr int all = (1 << n) - 1;
 
-    /** \brief Whether the bitmask \c components includes the array \c a */
+    /** \brief Whether the bitmask \c arrays includes the array of index \c a */
     AMREX_GPU_HOST_DEVICE
-    constexpr bool has (int components, int a) noexcept { return (components & a) != 0; }
+    constexpr bool has (int arrays, int a) noexcept { return ((arrays >> a) & 1) != 0; }
 }
 
 /**
- * \brief Atomically add a value to an array element, if the bit \c bit is set in the bitmask
- *        \c components of the arrays to deposit into (see VayArrays). Helper of
+ * \brief Atomically add a value to an element of the array of index \c a in \c A, if \c a
+ *        is in the bitmask \c arrays of the arrays to deposit into (see VayArrays). Helper of
  *        doVayDepositionShapeNKernel.
  */
-template <int bit, int components>
+template <int a, int arrays>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
-void vayAddNoRet (amrex::Array4<amrex::Real> const& arr, int i, int j, int k, amrex::Real value)
+void vayAddNoRet (amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> const& A,
+                  int i, int j, int k, amrex::Real value)
 {
-    if constexpr (VayArrays::has(components, bit)) {
-        amrex::Gpu::Atomic::AddNoRet(&arr(i, j, k), value);
+    if constexpr (VayArrays::has(arrays, a)) {
+        amrex::Gpu::Atomic::AddNoRet(&A[a](i, j, k), value);
     } else {
-        amrex::ignore_unused(arr, i, j, k, value);
+        amrex::ignore_unused(A, i, j, k, value);
     }
 }
 
@@ -2870,16 +2878,14 @@ void vayAddNoRet (amrex::Array4<amrex::Real> const& arr, int i, int j, int k, am
  * temporary arrays that are then combined into D (and, in 2D, directly into Dy).
  *
  * \tparam depos_order  deposition order
- * \tparam components   bitmask of the arrays to deposit into (see VayArrays). In 3D, only
- *                      t0_arr to t3_arr are used; in 2D (XZ), only t0_arr, t1_arr and Dy_arr
- *                      are used. The arrays not deposited into are not accessed.
+ * \tparam arrays       bitmask of the arrays to deposit into (see VayArrays). The arrays
+ *                      not deposited into are not accessed.
  * \param[in] ip           Index of the particle
  * \param[in] GetPosition  Functor that returns the particle position
  * \param[in] wp           Pointer to array of particle weights
  * \param[in] uxp,uyp,uzp  Pointer to arrays of particle momentum
  * \param[in] ion_lev      Pointer to array of particle ionization level, or null pointer
- * \param[in,out] t0_arr,t1_arr,t2_arr,t3_arr Array4 of the temporary arrays
- * \param[in,out] Dy_arr   Array4 of Dy (2D only)
+ * \param[in,out] A       Array4 of the arrays to deposit into, in the order of VayArrays
  * \param[in] dt           Time step for particle level
  * \param[in] relative_time Time at which to deposit D, relative to the time of the
  *                          current positions of the particles.
@@ -2888,7 +2894,7 @@ void vayAddNoRet (amrex::Array4<amrex::Real> const& arr, int i, int j, int k, am
  * \param[in] lo           Dimension-agnostic lower bounds of index domain
  * \param[in] q            Species charge
  */
-template <int depos_order, int components = VayArrays::all>
+template <int depos_order, int arrays = VayArrays::all>
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 void doVayDepositionShapeNKernel (const long ip,
                                   const GetParticlePosition<PIdx>& GetPosition,
@@ -2897,11 +2903,7 @@ void doVayDepositionShapeNKernel (const long ip,
                                   const amrex::ParticleReal* const uyp,
                                   const amrex::ParticleReal* const uzp,
                                   const int* const ion_lev,
-                                  amrex::Array4<amrex::Real> const& t0_arr,
-                                  amrex::Array4<amrex::Real> const& t1_arr,
-                                  [[maybe_unused]] amrex::Array4<amrex::Real> const& t2_arr,
-                                  [[maybe_unused]] amrex::Array4<amrex::Real> const& t3_arr,
-                                  [[maybe_unused]] amrex::Array4<amrex::Real> const& Dy_arr,
+                                  amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> const& A,
                                   const amrex::Real dt,
                                   const amrex::Real relative_time,
                                   const amrex::XDim3 & dinv,
@@ -3013,40 +3015,40 @@ void doVayDepositionShapeNKernel (const long ip,
 
                 if (i_new == i_old && k_new == k_old) {
                     // temp arrays for Dx and Dz
-                    vayAddNoRet<VayArrays::t0, components>(t0_arr, lo.x + i_new + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::t0, arrays>(A, lo.x + i_new + i, lo.y + k_new + k, 0,
                         wq * invvol * invdt * (sxn_szn - sxo_szo));
 
-                    vayAddNoRet<VayArrays::t1, components>(t1_arr, lo.x + i_new + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::t1, arrays>(A, lo.x + i_new + i, lo.y + k_new + k, 0,
                         wq * invvol * invdt * (sxn_szo - sxo_szn));
 
                     // Dy
-                    vayAddNoRet<VayArrays::Dy, components>(Dy_arr, lo.x + i_new + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::Dy, arrays>(A, lo.x + i_new + i, lo.y + k_new + k, 0,
                         wqy * 0.25_rt * (sxn_szn + sxn_szo + sxo_szn + sxo_szo));
                 } else {
                     // temp arrays for Dx and Dz
-                    vayAddNoRet<VayArrays::t0, components>(t0_arr, lo.x + i_new + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::t0, arrays>(A, lo.x + i_new + i, lo.y + k_new + k, 0,
                         wq * invvol * invdt * sxn_szn);
 
-                    vayAddNoRet<VayArrays::t0, components>(t0_arr, lo.x + i_old + i, lo.y + k_old + k, 0,
+                    vayAddNoRet<VayArrays::t0, arrays>(A, lo.x + i_old + i, lo.y + k_old + k, 0,
                         - wq * invvol * invdt * sxo_szo);
 
-                    vayAddNoRet<VayArrays::t1, components>(t1_arr, lo.x + i_new + i, lo.y + k_old + k, 0,
+                    vayAddNoRet<VayArrays::t1, arrays>(A, lo.x + i_new + i, lo.y + k_old + k, 0,
                         wq * invvol * invdt * sxn_szo);
 
-                    vayAddNoRet<VayArrays::t1, components>(t1_arr, lo.x + i_old + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::t1, arrays>(A, lo.x + i_old + i, lo.y + k_new + k, 0,
                         - wq * invvol * invdt * sxo_szn);
 
                     // Dy
-                    vayAddNoRet<VayArrays::Dy, components>(Dy_arr, lo.x + i_new + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::Dy, arrays>(A, lo.x + i_new + i, lo.y + k_new + k, 0,
                         wqy * 0.25_rt * sxn_szn);
 
-                    vayAddNoRet<VayArrays::Dy, components>(Dy_arr, lo.x + i_new + i, lo.y + k_old + k, 0,
+                    vayAddNoRet<VayArrays::Dy, arrays>(A, lo.x + i_new + i, lo.y + k_old + k, 0,
                         wqy * 0.25_rt * sxn_szo);
 
-                    vayAddNoRet<VayArrays::Dy, components>(Dy_arr, lo.x + i_old + i, lo.y + k_new + k, 0,
+                    vayAddNoRet<VayArrays::Dy, arrays>(A, lo.x + i_old + i, lo.y + k_new + k, 0,
                         wqy * 0.25_rt * sxo_szn);
 
-                    vayAddNoRet<VayArrays::Dy, components>(Dy_arr, lo.x + i_old + i, lo.y + k_old + k, 0,
+                    vayAddNoRet<VayArrays::Dy, arrays>(A, lo.x + i_old + i, lo.y + k_old + k, 0,
                         wqy * 0.25_rt * sxo_szo);
                 }
 
@@ -3076,41 +3078,41 @@ void doVayDepositionShapeNKernel (const long ip,
 
                     if (i_new == i_old && j_new == j_old && k_new == k_old) {
                         // temp arrays for Dx, Dy and Dz
-                        vayAddNoRet<VayArrays::t0, components>(t0_arr, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t0, arrays>(A, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
                             wq * invvol * invdt * (sxn_syn_szn - sxo_syo_szo));
 
-                        vayAddNoRet<VayArrays::t1, components>(t1_arr, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t1, arrays>(A, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
                             wq * invvol * invdt * (sxn_syn_szo - sxo_syo_szn));
 
-                        vayAddNoRet<VayArrays::t2, components>(t2_arr, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t2, arrays>(A, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
                             wq * invvol * invdt * (sxn_syo_szn - sxo_syn_szo));
 
-                        vayAddNoRet<VayArrays::t3, components>(t3_arr, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t3, arrays>(A, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
                             wq * invvol * invdt * (sxo_syn_szn - sxn_syo_szo));
                     } else {
                         // temp arrays for Dx, Dy and Dz
-                        vayAddNoRet<VayArrays::t0, components>(t0_arr, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t0, arrays>(A, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_new + k,
                             wq * invvol * invdt * sxn_syn_szn);
 
-                        vayAddNoRet<VayArrays::t0, components>(t0_arr, lo.x + i_old + i, lo.y + j_old + j, lo.z + k_old + k,
+                        vayAddNoRet<VayArrays::t0, arrays>(A, lo.x + i_old + i, lo.y + j_old + j, lo.z + k_old + k,
                             - wq * invvol * invdt * sxo_syo_szo);
 
-                        vayAddNoRet<VayArrays::t1, components>(t1_arr, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_old + k,
+                        vayAddNoRet<VayArrays::t1, arrays>(A, lo.x + i_new + i, lo.y + j_new + j, lo.z + k_old + k,
                             wq * invvol * invdt * sxn_syn_szo);
 
-                        vayAddNoRet<VayArrays::t1, components>(t1_arr, lo.x + i_old + i, lo.y + j_old + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t1, arrays>(A, lo.x + i_old + i, lo.y + j_old + j, lo.z + k_new + k,
                             - wq * invvol * invdt * sxo_syo_szn);
 
-                        vayAddNoRet<VayArrays::t2, components>(t2_arr, lo.x + i_new + i, lo.y + j_old + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t2, arrays>(A, lo.x + i_new + i, lo.y + j_old + j, lo.z + k_new + k,
                             wq * invvol * invdt * sxn_syo_szn);
 
-                        vayAddNoRet<VayArrays::t2, components>(t2_arr, lo.x + i_old + i, lo.y + j_new + j, lo.z + k_old + k,
+                        vayAddNoRet<VayArrays::t2, arrays>(A, lo.x + i_old + i, lo.y + j_new + j, lo.z + k_old + k,
                             - wq * invvol * invdt * sxo_syn_szo);
 
-                        vayAddNoRet<VayArrays::t3, components>(t3_arr, lo.x + i_old + i, lo.y + j_new + j, lo.z + k_new + k,
+                        vayAddNoRet<VayArrays::t3, arrays>(A, lo.x + i_old + i, lo.y + j_new + j, lo.z + k_new + k,
                             wq * invvol * invdt * sxo_syn_szn);
 
-                        vayAddNoRet<VayArrays::t3, components>(t3_arr, lo.x + i_new + i, lo.y + j_old + j, lo.z + k_old + k,
+                        vayAddNoRet<VayArrays::t3, arrays>(A, lo.x + i_new + i, lo.y + j_old + j, lo.z + k_old + k,
                             - wq * invvol * invdt * sxn_syo_szo);
                     }
                 }
@@ -3119,7 +3121,7 @@ void doVayDepositionShapeNKernel (const long ip,
 #endif
 #else
     amrex::ignore_unused(ip, GetPosition, wp, uxp, uyp, uzp, ion_lev,
-        t0_arr, t1_arr, dt, relative_time, dinv, xyzmin, lo, q);
+        A, dt, relative_time, dinv, xyzmin, lo, q);
 #endif // #if !(defined WARPX_DIM_RZ || defined WARPX_DIM_1D_Z ...)
 }
 
@@ -3175,8 +3177,8 @@ void doVayDepositionCombineTempArrays (
  *        (and into Dy in 2D), then combine them into \c Dx_fab, \c Dy_fab, \c Dz_fab.
  *
  * \param[in,out] Dx_fab,Dy_fab,Dz_fab FArrayBox of Vay current density
- * \param[in] deposit  callable with arguments (t0_arr, t1_arr, t2_arr, t3_arr, Dy_arr), the
- *                     Array4s to deposit into (see doVayDepositionShapeNKernel)
+ * \param[in] deposit  callable with, as argument, the GpuArray of the Array4s to deposit into
+ *                     (see VayArrays and doVayDepositionShapeNKernel)
  */
 template <typename F>
 void doVayDepositionWithTempArrays ([[maybe_unused]] amrex::FArrayBox& Dx_fab,
@@ -3198,20 +3200,18 @@ void doVayDepositionWithTempArrays ([[maybe_unused]] amrex::FArrayBox& Dx_fab,
     temp_fab.setVal<amrex::RunOn::Device>(0._rt);
     amrex::Array4<amrex::Real> const& temp_arr = temp_fab.array();
 
-    // Array where Dy is deposited directly (2D only)
-    amrex::Array4<amrex::Real> const& Dy_arr = Dy_fab.array();
-
-    // Components of the temporary arrays
-    amrex::Array4<amrex::Real> const t0_arr(temp_arr, 0, 1);
-    amrex::Array4<amrex::Real> const t1_arr(temp_arr, 1, 1);
+    // Arrays to deposit into: the components of the temporary arrays and, in 2D, Dy
 #if defined(WARPX_DIM_3D)
-    amrex::Array4<amrex::Real> const t2_arr(temp_arr, 2, 1);
-    amrex::Array4<amrex::Real> const t3_arr(temp_arr, 3, 1);
+    const amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> A{
+        amrex::Array4<amrex::Real>(temp_arr, 0, 1), amrex::Array4<amrex::Real>(temp_arr, 1, 1),
+        amrex::Array4<amrex::Real>(temp_arr, 2, 1), amrex::Array4<amrex::Real>(temp_arr, 3, 1)};
 #else
-    amrex::Array4<amrex::Real> const t2_arr, t3_arr; // not used
+    const amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> A{
+        amrex::Array4<amrex::Real>(temp_arr, 0, 1), amrex::Array4<amrex::Real>(temp_arr, 1, 1),
+        Dy_fab.array()};
 #endif
 
-    deposit(t0_arr, t1_arr, t2_arr, t3_arr, Dy_arr);
+    deposit(A);
 
     doVayDepositionCombineTempArrays(temp_arr, Dx_fab, Dy_fab, Dz_fab);
 
@@ -3285,16 +3285,14 @@ void doVayDepositionShapeN (const GetParticlePosition<PIdx>& GetPosition,
 
     // Loop over particles and deposit (Dx,Dy,Dz) into Dx_fab, Dy_fab and Dz_fab.
     doVayDepositionWithTempArrays(Dx_fab, Dy_fab, Dz_fab,
-        [&] (amrex::Array4<amrex::Real> const& t0_arr, amrex::Array4<amrex::Real> const& t1_arr,
-             amrex::Array4<amrex::Real> const& t2_arr, amrex::Array4<amrex::Real> const& t3_arr,
-             amrex::Array4<amrex::Real> const& Dy_arr)
+        [&] (amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> const& A)
     {
         // amrex::For: iterations scatter-add into shared nodes (no SIMD pragma, see issue #7097)
         amrex::For(np_to_deposit, [=] AMREX_GPU_DEVICE (long ip)
         {
             doVayDepositionShapeNKernel<depos_order>(
-                ip, GetPosition, wp, uxp, uyp, uzp, ion_lev, t0_arr, t1_arr, t2_arr, t3_arr,
-                Dy_arr, dt, relative_time, dinv, xyzmin, lo, q);
+                ip, GetPosition, wp, uxp, uyp, uzp, ion_lev, A, dt, relative_time, dinv,
+                xyzmin, lo, q);
         } );
     });
 
@@ -3305,16 +3303,11 @@ void doVayDepositionShapeN (const GetParticlePosition<PIdx>& GetPosition,
  * \brief Functor that deposits the temporary arrays of the Vay deposition of one particle,
  *        for doSharedDeposition. See doVayDepositionShapeNKernel for the members.
  *
- * The arrays are, in this order, t0, t1, t2 and t3 in 3D, and t0, t1 and Dy in 2D (XZ).
- *
  * \tparam depos_order  deposition order
  */
 template <int depos_order>
 struct VayParticleDeposit
 {
-    //! Number of arrays deposited into
-    static constexpr int narrays = (AMREX_SPACEDIM == 3) ? 4 : 3;
-
     GetParticlePosition<PIdx> GetPosition;
     const amrex::ParticleReal* wp;
     const amrex::ParticleReal* uxp;
@@ -3329,29 +3322,15 @@ struct VayParticleDeposit
     amrex::Real q;
 
     /** \brief Deposit particle \c ip into the arrays in the bitmask \c arrays (bit n for
-     *         array n of \c A) */
+     *         array n of \c A, see VayArrays) */
     template <int arrays>
     AMREX_GPU_DEVICE AMREX_FORCE_INLINE
     void deposit (const long ip,
-                  amrex::GpuArray<amrex::Array4<amrex::Real>, narrays> const& A) const
+                  amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> const& A) const
     {
-        // The bit n of `arrays` (for array n of A) is mapped to the VayArrays bits below,
-        // which relies on t0 to t3 being bits 0 to 3
-        static_assert(VayArrays::t0 == 1 && VayArrays::t1 == 2 &&
-                      VayArrays::t2 == 4 && VayArrays::t3 == 8);
-        // The arrays not in the bitmask are not accessed: pass A[0] for them
-#if defined(WARPX_DIM_3D)
         doVayDepositionShapeNKernel<depos_order, arrays>(
-            ip, GetPosition, wp, uxp, uyp, uzp, ion_lev, A[0], A[1], A[2], A[3], A[0],
-            dt, relative_time, dinv, xyzmin, lo, q);
-#else
-        // In 2D, A[2] is Dy: map bit 2 of `arrays` to VayArrays::Dy
-        constexpr int components = (arrays & (VayArrays::t0 | VayArrays::t1)) |
-                                   ((arrays & 4) ? VayArrays::Dy : 0);
-        doVayDepositionShapeNKernel<depos_order, components>(
-            ip, GetPosition, wp, uxp, uyp, uzp, ion_lev, A[0], A[1], A[0], A[0], A[2],
-            dt, relative_time, dinv, xyzmin, lo, q);
-#endif
+            ip, GetPosition, wp, uxp, uyp, uzp, ion_lev, A, dt, relative_time, dinv, xyzmin,
+            lo, q);
     }
 };
 
@@ -3427,31 +3406,21 @@ void doVayDepositionSharedShapeN (
 
     const VayParticleDeposit<depos_order> deposit_particle{
         GetPosition, wp, uxp, uyp, uzp, ion_lev, dt, relative_time, dinv, xyzmin, lo, q};
-    constexpr int narrays = VayParticleDeposit<depos_order>::narrays;
     // The temporary arrays have the staggering of Dx (see doVayDepositionWithTempArrays)
     const amrex::IntVect temp_type = Dx_fab.box().type();
 #if defined(WARPX_DIM_3D)
-    const amrex::GpuArray<amrex::IntVect, narrays> types{
+    const amrex::GpuArray<amrex::IntVect, VayArrays::n> types{
         temp_type, temp_type, temp_type, temp_type};
 #else
-    const amrex::GpuArray<amrex::IntVect, narrays> types{
+    const amrex::GpuArray<amrex::IntVect, VayArrays::n> types{
         temp_type, temp_type, Dy_fab.box().type()};
 #endif
 
     doVayDepositionWithTempArrays(Dx_fab, Dy_fab, Dz_fab,
-        [&] (amrex::Array4<amrex::Real> const& t0_arr, amrex::Array4<amrex::Real> const& t1_arr,
-             [[maybe_unused]] amrex::Array4<amrex::Real> const& t2_arr,
-             [[maybe_unused]] amrex::Array4<amrex::Real> const& t3_arr,
-             [[maybe_unused]] amrex::Array4<amrex::Real> const& Dy_arr)
+        [&] (amrex::GpuArray<amrex::Array4<amrex::Real>, VayArrays::n> const& A)
     {
-#if defined(WARPX_DIM_3D)
-        const amrex::GpuArray<amrex::Array4<amrex::Real>, narrays> arrays{
-            t0_arr, t1_arr, t2_arr, t3_arr};
-#else
-        const amrex::GpuArray<amrex::Array4<amrex::Real>, narrays> arrays{t0_arr, t1_arr, Dy_arr};
-#endif
-        doSharedDeposition<narrays>(deposit_particle, arrays, types, ngrow, a_bins, box,
-                                    a_tbox_max_size, threads_per_block, bin_size);
+        doSharedDeposition<VayArrays::n>(deposit_particle, A, types, ngrow, a_bins, box,
+                                         a_tbox_max_size, threads_per_block, bin_size);
     });
 #else
     amrex::ignore_unused(GetPosition, wp, uxp, uyp, uzp, ion_lev, Dx_fab, Dy_fab, Dz_fab,
